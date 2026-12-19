@@ -115,4 +115,3 @@ jobs:
           tag_name: helper-${{ github.run_number }}
           name: CEVORA Chess Helper build ${{ github.run_number }}
           files: CEVORA-Chess-Helper.apk
-          
