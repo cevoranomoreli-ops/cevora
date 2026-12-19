@@ -1,0 +1,118 @@
+name: Build Chess Helper APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'chesshelper*.zip'
+      - .github/workflows/chess-helper.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the project
+        run: |
+          ZIP=""
+          for z in chesshelper*.zip; do ZIP="$z"; break; done
+          test -f "$ZIP" || { echo "No chesshelper zip in the repo root"; exit 1; }
+          unzip -q -o "$ZIP"
+          ls chesshelper
+
+      - name: Get Stockfish 19 for Android
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/chesshelper/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$OUT" "$RUNNER_TEMP/sf"
+          cd "$RUNNER_TEMP/sf"
+
+          gh release download sf_19 --repo official-stockfish/Stockfish --pattern '*android*' || echo "No Android assets in the release"
+          ls -la
+
+          for f in *; do
+            [ -f "$f" ] || continue
+            d="x_$f"
+            mkdir -p "$d"
+            case "$f" in
+              *.zip) unzip -q "$f" -d "$d" || true ;;
+              *.tar|*.tar.gz|*.tgz) tar -xf "$f" -C "$d" || true ;;
+              *) cp "$f" "$d/" ;;
+            esac
+          done
+
+          BASE=""
+          DP=""
+          while IFS= read -r f; do
+            if [ "$(head -c4 "$f" | tail -c3)" = "ELF" ] && readelf -h "$f" 2>/dev/null | grep AArch64 >/dev/null; then
+              case "$f" in
+                *dotprod*) if [ -z "$DP" ]; then DP="$PWD/${f#./}"; fi ;;
+                *) if [ -z "$BASE" ]; then BASE="$PWD/${f#./}"; fi ;;
+              esac
+            fi
+          done < <(find . -mindepth 2 -type f)
+
+          if [ -z "$BASE" ] && [ -z "$DP" ]; then
+            echo "No prebuilt Android binary in the release. Building Stockfish 19 from source with the NDK."
+            curl -fL -o src.tar.gz https://github.com/official-stockfish/Stockfish/archive/refs/tags/sf_19.tar.gz
+            mkdir src
+            tar -xzf src.tar.gz -C src --strip-components=1
+            NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+            test -d "$NDK" || { echo "No Android NDK found on this runner"; exit 1; }
+            export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+            cd src/src
+            make -j4 build ARCH=armv8-dotprod COMP=ndk
+            cp stockfish "$RUNNER_TEMP/sf/sf_dp"
+            make clean
+            make -j4 build ARCH=armv8 COMP=ndk
+            cp stockfish "$RUNNER_TEMP/sf/sf_base"
+            cd "$RUNNER_TEMP/sf"
+            DP="$RUNNER_TEMP/sf/sf_dp"
+            BASE="$RUNNER_TEMP/sf/sf_base"
+          fi
+
+          if [ -z "$BASE" ]; then BASE="$DP"; fi
+          if [ -z "$DP" ]; then DP="$BASE"; fi
+          echo "Using base build: $BASE"
+          echo "Using dotprod build: $DP"
+          cp "$BASE" "$OUT/libstockfish.so"
+          cp "$DP" "$OUT/libstockfish_dp.so"
+          chmod 755 "$OUT"/*.so
+          ls -la "$OUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build the APK
+        working-directory: chesshelper
+        run: gradle --no-daemon assembleDebug
+
+      - name: Name the APK
+        run: cp chesshelper/app/build/outputs/apk/debug/app-debug.apk CEVORA-Chess-Helper.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CEVORA-Chess-Helper
+          path: CEVORA-Chess-Helper.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: helper-${{ github.run_number }}
+          name: CEVORA Chess Helper build ${{ github.run_number }}
+          files: CEVORA-Chess-Helper.apk
+          
